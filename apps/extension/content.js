@@ -28,6 +28,11 @@
   let visibility = null;
   const watched = new Set();
   const recordedDetailVisits = new Set();
+  const detailVisitIds = new Map();
+  const detailCaptureAttempts = new Map();
+  const detailFingerprints = new Map();
+  const detailPending = new Map();
+  const detailVisitTimes = new Map();
   const controller = { extensionId, runtime, isAlive: null, stop: null };
   globalThis.__xMemoryCaptureController = controller;
 
@@ -48,6 +53,11 @@
     routeTimer = null;
     watched.clear();
     recordedDetailVisits.clear();
+    detailVisitIds.clear();
+    detailCaptureAttempts.clear();
+    detailFingerprints.clear();
+    detailPending.clear();
+    detailVisitTimes.clear();
     if (globalThis.__xMemoryCaptureController === controller) {
       delete globalThis.__xMemoryCaptureController;
     }
@@ -87,15 +97,14 @@
   }
 
   function textFrom(article) {
-    const readView = article.querySelector('[data-testid="twitterArticleReadView"]');
-    const richText = article.querySelector(
-      '[data-testid="twitterArticleRichTextView"], .longform-unstyled, .x-article-body'
-    ) || readView;
-    if (richText) {
-      const body = cleanText(richText.innerText || richText.textContent || '');
+    const articleBody = article.querySelector(
+      '[data-testid="twitterArticleRichTextView"], [data-testid="longformRichText"], [data-testid="articleBody"], .longform-unstyled, .x-article-body'
+    ) || (article.matches?.('[data-testid="twitterArticleReadView"]') ? article : article.querySelector('[data-testid="twitterArticleReadView"]'));
+    if (articleBody) {
+      const body = cleanText(articleBody.innerText || articleBody.textContent || '');
       const titleNode = article.querySelector(
-        '[data-testid="twitter-article-title"], [data-testid="twitterArticleTitle"]'
-      ) || readView?.querySelector('h1');
+        '[data-testid="twitter-article-title"], [data-testid="twitterArticleTitle"], [data-article-part="title"]'
+      ) || articleBody.querySelector('h1');
       const title = cleanText(titleNode?.innerText || titleNode?.textContent || '');
       const text = title && body && !body.startsWith(title) ? `${title}\n\n${body}` : body || title;
       if (text) return text.slice(0, MAX_CAPTURED_TEXT_LENGTH);
@@ -105,7 +114,8 @@
       .map((node) => cleanText(node.innerText || node.textContent || ''))
       .filter(Boolean)
       .join('\n\n');
-    return text.slice(0, MAX_CAPTURED_TEXT_LENGTH);
+    const modernText = article.querySelector('div[lang][dir="auto"].whitespace-pre-wrap');
+    return (text || cleanText(modernText?.innerText || modernText?.textContent || '')).slice(0, MAX_CAPTURED_TEXT_LENGTH);
   }
 
   function cleanText(value) {
@@ -126,10 +136,23 @@
         return false;
       }
     });
-    const handle = profileLink?.getAttribute('href')?.replace(/^\//, '') || '';
+    const routeHandle = location.pathname.match(/^\/([^/]+)\/status\/\d+(?:\/|$)/)?.[1] || '';
+    const modernLinks = routeHandle && routeHandle !== 'i'
+      ? [...article.querySelectorAll('a[href]')].filter((link) => {
+        try { return new URL(link.href, location.href).pathname.toLowerCase() === `/${routeHandle.toLowerCase()}`; }
+        catch { return false; }
+      }) : [];
+    const profileLinks = modernLinks.length ? modernLinks : [...article.querySelectorAll('a[href]')].filter((link) => {
+      try { return /^\/[^/]+$/.test(new URL(link.href, location.href).pathname); }
+      catch { return false; }
+    });
+    const modernName = profileLinks.map((link) => cleanText(link.innerText || link.textContent || ''))
+      .find((value) => value && !value.startsWith('@')) || '';
+    const handle = profileLink?.getAttribute('href')?.replace(/^\//, '') ||
+      (modernLinks.length ? routeHandle : profileLinks[0]?.getAttribute('href')?.replace(/^\//, '') || '');
     const lines = (block?.innerText || '').split('\n').map((line) => line.trim()).filter(Boolean);
     return {
-      authorName: lines[0] || '',
+      authorName: lines[0] || modernName,
       authorHandle: handle,
       avatarUrl: absoluteUrl(article.querySelector('img[src*="profile_images"]')?.src || '')
     };
@@ -168,10 +191,12 @@
         const quote = node.closest('div[role="link"]');
         return !quote || !article.contains(quote);
       });
-      const linkNode = time?.closest('a');
-      const postId = linkNode?.href.match(/\/status\/(\d+)/)?.[1];
+      const legacyLink = time?.closest('a');
+      const permalink = article.closest?.('[data-href*="/status/"]')?.getAttribute('data-href') || legacyLink?.href ||
+        [...article.querySelectorAll('a[href*="/status/"]')].map((link) => link.href).find((href) => /\/status\/\d+/.test(href));
+      const postId = permalink?.match(/\/status\/(\d+)/)?.[1];
       if (!postId) return;
-      const link = absoluteUrl(linkNode.href) || `https://x.com/i/status/${postId}`;
+      const link = absoluteUrl(permalink) || `https://x.com/i/status/${postId}`;
       const post = postFrom(article, postId, link);
       const fingerprint = JSON.stringify([post.text, post.authorName, post.media.map((item) => item.url)]);
       if (pending.has(postId)) {
@@ -212,7 +237,7 @@
       }
     }
     if (location.pathname !== '/home') return;
-    for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
+    for (const article of document.querySelectorAll('main article, article[data-testid="tweet"]')) {
       if (!watched.has(article)) {
         watched.add(article);
         visibility.observe(article);
@@ -222,28 +247,58 @@
     }
   }
 
-  function captureDetail() {
+  async function captureDetail({ force = false } = {}) {
     if (!contextIsAlive()) {
       stopCapture();
-      return;
+      return false;
     }
     const postId = statusIdFromUrl();
-    if (!postId) return;
+    if (!postId) return false;
     // X is a SPA: MutationObserver and the route timer fire captureDetail many times
     // for the same detail view. Record one visit per post per page lifecycle, but allow
     // a new visit when the user navigates away and comes back via a different path cycle.
     const visitKey = `${location.pathname}:${postId}`;
-    if (recordedDetailVisits.has(visitKey)) return;
+    if (detailPending.has(visitKey)) return detailPending.get(visitKey);
+    const lastAttempt = detailCaptureAttempts.get(visitKey) || 0;
+    if (recordedDetailVisits.has(visitKey) && !force && Date.now() - lastAttempt < 1000) return true;
     recordedDetailVisits.add(visitKey);
-    const article = document.querySelector('article[data-testid="tweet"]');
+    detailCaptureAttempts.set(visitKey, Date.now());
+    const readView = document.querySelector('main [data-testid="twitterArticleReadView"]');
+    const modernArticle = [...document.querySelectorAll('main article')].find((node) =>
+      (node.querySelector('.x-article-body') || node.querySelector('div[lang][dir="auto"].whitespace-pre-wrap')) &&
+      [...node.querySelectorAll('a[href*="/status/"], a[href*="/article/"]')].some((link) =>
+        link.href.match(/\/(?:status|article)\/(\d+)(?:[/?#]|$)/)?.[1] === postId)
+    );
+    const article = readView || modernArticle || [...document.querySelectorAll('article[data-testid="tweet"]')].find((node) =>
+      [...node.querySelectorAll('a[href*="/status/"]')].some((link) => link.href.match(/\/status\/(\d+)/)?.[1] === postId)
+    );
     const link = absoluteUrl(location.href);
     const post = article ? postFrom(article, postId, link) : { url: link };
-    const visitId = `${location.hostname}:${postId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    const visitId = detailVisitIds.get(visitKey) || `${location.hostname}:${postId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    detailVisitIds.set(visitKey, visitId);
+    const visitedAt = detailVisitTimes.get(visitKey) || new Date().toISOString();
+    detailVisitTimes.set(visitKey, visitedAt);
+    const fingerprint = JSON.stringify([post.url, post.text, post.authorName, post.authorHandle, post.avatarUrl, post.media]);
+    if (detailFingerprints.get(visitKey) === fingerprint) return true;
     // Spread post first so its `id` (equal to postId) cannot overwrite the unique visit id.
-    sendRuntimeMessage({
-      type: 'footprints.upsert',
-      visit: { ...post, postId, id: visitId, visitedAt: new Date().toISOString() }
-    }).catch(() => { recordedDetailVisits.delete(visitKey); });
+    const request = (async () => {
+      const response = await sendRuntimeMessage({
+        type: 'footprints.upsert',
+        visit: { ...post, postId, id: visitId, visitedAt }
+      });
+      if (!response?.ok) throw new Error(response?.error?.message || '保存失败');
+      if (detailVisitIds.get(visitKey) === visitId) detailFingerprints.set(visitKey, fingerprint);
+      return true;
+    })();
+    detailPending.set(visitKey, request);
+    try {
+      return await request;
+    } catch (error) {
+      detailCaptureAttempts.delete(visitKey);
+      throw error;
+    } finally {
+      if (detailPending.get(visitKey) === request) detailPending.delete(visitKey);
+    }
   }
 
   let scanQueued = false;
@@ -262,12 +317,12 @@
     if (captureTimer) return;
     captureTimer = setTimeout(() => {
       captureTimer = null;
-      captureDetail();
+      captureDetail().catch(() => {});
     }, 350);
   }
 
   captureVisibleTimeline();
-  captureDetail();
+  captureDetail().catch(() => {});
   mutationObserver = new MutationObserver(scheduleCapture);
   mutationObserver.observe(document.documentElement, { childList: true, subtree: true });
   let lastPath = location.pathname;
@@ -280,8 +335,14 @@
       lastPath = location.pathname;
       // Clear per-view dedup state on navigation so returning to a post counts as a new visit.
       recordedDetailVisits.clear();
+      detailVisitIds.clear();
+      detailCaptureAttempts.clear();
+      detailFingerprints.clear();
+      detailPending.clear();
+      detailVisitTimes.clear();
       scheduleCapture();
     }
+    captureDetail().catch(() => {});
   }, 500);
   try {
     runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -290,11 +351,18 @@
         return;
       }
       if (message?.type !== 'memory.capture.current') return;
+      if (statusIdFromUrl()) {
+        captureDetail({ force: true }).then(
+          () => sendResponse({ ok: true }),
+          (error) => sendResponse({ ok: false, error: error.message })
+        );
+        return true;
+      }
       if (location.pathname !== '/home') {
-        sendResponse({ ok: false, error: '请先打开 X 首页' });
+        sendResponse({ ok: false, error: '请打开 X 首页或帖子详情页' });
         return;
       }
-      const articles = [...document.querySelectorAll('article[data-testid="tweet"]')];
+      const articles = [...document.querySelectorAll('main article, article[data-testid="tweet"]')];
       const requests = articles.filter((article) => {
         const rect = article.getBoundingClientRect();
         return rect.bottom > 0 && rect.top < innerHeight;

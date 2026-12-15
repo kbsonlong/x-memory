@@ -19,6 +19,25 @@ export async function handleMessage(message, sender = {}) {
         return { ok: true, data: await query.search(message) };
       case 'memory.query.feed':
         return { ok: true, data: await query.getFeed() };
+      case 'memory.favorite.set': {
+        const postId = String(message.postId || '').trim();
+        if (!/^\d+$/.test(postId)) throw new TypeError('postId must be a numeric X status ID');
+        const item = (await query.getFeed()).find((entry) => entry.id === postId);
+        if (!item) throw new Error('找不到这条帖子记录');
+        const favorited = Boolean(message.favorited);
+        const entities = [item.post, ...item.observations, ...item.visits].filter(Boolean);
+        for (const entity of entities) {
+          const payload = { ...entity.payload, favorited };
+          if (entity.type === 'post') {
+            await repository.put(makePost({ id: postId, payload, source: entity.source, subject: entity.subject, observedAt: entity.observedAt }));
+          } else if (entity.type === 'timeline_observation') {
+            await repository.put(makeTimelineObservation({ id: entity.id, postId, payload, source: entity.source, observedAt: entity.observedAt }));
+          } else if (entity.type === 'visit_event') {
+            await repository.put(makeVisitEvent({ id: entity.id, postId, payload, source: entity.source, observedAt: entity.observedAt }));
+          }
+        }
+        return { ok: true, data: { postId, favorited } };
+      }
       case 'memory.settings.get':
         return { ok: true, data: await getSettings() };
       case 'memory.settings.save': {

@@ -254,6 +254,7 @@ function visibleItems() {
   return allItems.filter((item) => {
     if (activeFilter === 'visited' && !item.visits.length) return false;
     if (activeFilter === 'timeline' && !item.post && !item.observations.length) return false;
+    if (activeFilter === 'favorites' && mergedPayload(item).favorited !== true) return false;
     return !needle || searchableText(item).includes(needle);
   });
 }
@@ -345,6 +346,29 @@ function addRecord(item) {
 
   createMedia(node.querySelector('.media-grid'), media);
   node.querySelector('.visit-count').textContent = item.visits.length ? `访问 ${item.visits.length} 次` : '仅本地保存';
+  const favoriteButton = node.querySelector('.favorite-button');
+  const isFavorite = payload.favorited === true;
+  favoriteButton.classList.toggle('active', isFavorite);
+  favoriteButton.setAttribute('aria-pressed', String(isFavorite));
+  favoriteButton.querySelector('span').textContent = isFavorite ? '已收藏' : '收藏';
+  favoriteButton.addEventListener('click', async () => {
+    favoriteButton.disabled = true;
+    try {
+      const response = await send({ type: 'memory.favorite.set', postId, favorited: !isFavorite });
+      if (!response?.ok) throw new Error(response?.error?.message || '更新收藏失败');
+      await loadRecords();
+      toast('success', response.data.favorited ? '已加入收藏' : '已取消收藏');
+    } catch (error) {
+      const outdatedBackground = /unknown message type/i.test(error.message);
+      const message = outdatedBackground
+        ? '扩展后台尚未加载收藏功能，请在扩展管理页重新加载 X Memory 后重试。'
+        : `收藏更新失败：${error.message}`;
+      setStatus(message, true);
+      toast('error', message);
+    } finally {
+      favoriteButton.disabled = false;
+    }
+  });
   const open = node.querySelector('.open-button');
   if (url) {
     open.addEventListener('click', () => chrome.tabs.create({ url }));
@@ -486,10 +510,14 @@ function renderEmpty(isSearch) {
   empty.className = 'empty-state';
   const iconId = isSearch ? 'i-search' : 'i-inbox';
   empty.innerHTML = `<div class="empty-ico"><svg class="ico"><use href="#${iconId}"></use></svg></div><strong></strong><span></span>`;
-  empty.querySelector('strong').textContent = isSearch ? '没有找到匹配的内容' : '记忆库还是空的';
+  const filterLabels = { timeline: '时间线', visited: '已访问', favorites: '收藏' };
+  const filteredEmpty = !isSearch && activeFilter !== 'all';
+  empty.querySelector('strong').textContent = isSearch
+    ? '没有找到匹配的内容'
+    : filteredEmpty ? `还没有${filterLabels[activeFilter]}记录` : '记忆库还是空的';
   empty.querySelector('span').textContent = isSearch
     ? '换个关键词，或清除筛选条件再试试。'
-    : '打开 X 页面后，插件会自动保存可见帖子。';
+    : filteredEmpty ? '切换到“全部”查看其他记录。' : '打开 X 页面后，插件会自动保存可见帖子。';
   records.append(empty);
   document.querySelector('#pagination').hidden = true;
 }
@@ -670,9 +698,9 @@ async function exportData(format, sourceId) {
       const rows = response.data.map((item) => {
         const entities = [item.post, ...item.observations, ...item.visits].filter(Boolean);
         const payload = Object.assign({}, ...entities.reverse().map((entity) => entity.payload || {}));
-        return [item.id, payload.text || '', payload.authorName || '', payload.authorHandle || '', payload.url || '', entities.some((entity) => entity.type === 'visit_event') ? 'true' : 'false'];
+        return [item.id, payload.text || '', payload.authorName || '', payload.authorHandle || '', payload.url || '', entities.some((entity) => entity.type === 'visit_event') ? 'true' : 'false', payload.favorited === true ? 'true' : 'false'];
       });
-      content = [['post_id', 'text', 'author_name', 'author_handle', 'url', 'visited'], ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n');
+      content = [['post_id', 'text', 'author_name', 'author_handle', 'url', 'visited', 'favorited'], ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n');
       type = 'text/csv;charset=utf-8';
       extension = 'csv';
     }
@@ -736,9 +764,10 @@ async function refreshRecords() {
       if (!response?.ok) throw new Error(response?.error || '无法采集当前页面');
     }
     await loadRecords();
+    setStatus(tab?.url && /^https:\/\/(x\.com|twitter\.com)\//.test(tab.url) ? '当前 X 页面已重新采集' : '本地记录已刷新');
   } catch (error) {
     await loadRecords();
-    setStatus(`当前页面同步失败：${error.message}；请刷新 X 页面后重试`, true);
+    setStatus(`当前页面采集失败：${error.message}；请刷新 X 页面后重试`, true);
   } finally {
     refreshButton.classList.remove('is-spinning');
   }
